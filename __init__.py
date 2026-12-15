@@ -52,6 +52,7 @@ class NTR_PT_export_imd(bpy.types.Panel):
 
         layout.prop(operator, 'imd_export')
         layout.prop(operator, 'imd_magnification')
+        layout.prop(operator, 'imd_apply_modifiers')
         layout.prop(operator, 'imd_use_primitive_strip')
         layout.prop(operator, 'imd_compress_nodes')
         layout.prop(operator, 'imd_root_name')
@@ -182,6 +183,16 @@ class ExportNitro(bpy.types.Operator, ExportHelper):
     imd_magnification: FloatProperty(name="Magnification",
                                      default=0.0625,
                                      precision=4)
+    imd_apply_modifiers: BoolProperty(
+        name="Apply modifiers",
+        description=(
+            "Export meshes the way they look in the viewport, with their "
+            "modifiers (Mirror, Subdivision, Smooth by Angle...) and "
+            "shape keys applied. Armature modifiers are never applied, "
+            "the bones and the .ica take care of those. Your Blender "
+            "file isn't changed"
+        ),
+        default=True)
     imd_use_primitive_strip: BoolProperty(name="Use primitive strip",
                                           default=True)
     imd_compress_nodes: EnumProperty(

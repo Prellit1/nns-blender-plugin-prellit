@@ -58,7 +58,7 @@ def generate_imd(settings, model):
 
     output = _serialize(imd, settings['pretty_print'])
 
-    with open(settings['filepath'] + '.imd', 'w') as f:
+    with open(settings['filepath'] + '.imd', 'w', encoding='utf-8') as f:
         f.write(output)
 
 
@@ -72,7 +72,7 @@ def generate_ita(settings):
 
     output = _serialize(ita, settings['pretty_print'])
 
-    with open(settings['filepath'] + '.ita', 'w') as f:
+    with open(settings['filepath'] + '.ita', 'w', encoding='utf-8') as f:
         f.write(output)
 
 
@@ -86,7 +86,7 @@ def generate_ica(settings, model):
 
     output = _serialize(ica, settings['pretty_print'])
 
-    with open(settings['filepath'] + '.ica', 'w') as f:
+    with open(settings['filepath'] + '.ica', 'w', encoding='utf-8') as f:
         f.write(output)
 
 
@@ -100,7 +100,7 @@ def generate_itp(settings, model):
 
     output = _serialize(itp, settings['pretty_print'])
 
-    with open(settings['filepath'] + '.itp', 'w') as f:
+    with open(settings['filepath'] + '.itp', 'w', encoding='utf-8') as f:
         f.write(output)
 
 
@@ -114,7 +114,7 @@ def generate_ima(settings, model):
 
     output = _serialize(ima, settings['pretty_print'])
 
-    with open(settings['filepath'] + '.ima', 'w') as f:
+    with open(settings['filepath'] + '.ima', 'w', encoding='utf-8') as f:
         f.write(output)
 
 
@@ -124,15 +124,23 @@ def save(context, settings):
 
     logger.create_log(settings['filepath'], settings['generate_log'])
 
+    model = None
     try:
-        model = None
-
         if (settings['imd_export']
            or settings['ica_export']
            or settings['itp_export']
            or settings.get('ima_export', False)):
             model = NitroModel(settings)
             model.collect()
+            if settings['imd_export'] and not model.polygons:
+                raise ValueError(
+                    "Nothing to export: none of the mesh faces has a "
+                    "material, and faces without a material are left "
+                    "out. Give your mesh a material (for example with "
+                    "Create NNS Material in the Material tab). If you only "
+                    "want the animation files, turn off Export .imd."
+                    + ''.join(' ' + w for w in model.warnings[:3])
+                )
 
         if settings['ita_export']:
             generate_ita(settings)
@@ -149,6 +157,8 @@ def save(context, settings):
 
         return model.warnings if model is not None else []
     finally:
+        if model is not None:
+            model.free_temp_meshes()
         # Always release the log file handle, even if the export raises.
         logger.close_log()
 

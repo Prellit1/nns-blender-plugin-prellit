@@ -2,7 +2,21 @@ import bpy
 from mathutils import Quaternion
 import xml.etree.ElementTree as ET
 from math import degrees
-from .nns_model import NitroModel
+from .nns_model import (NitroModel, object_local_matrix,
+                        is_transform_animated, scale_and_rotation)
+
+
+def object_node_matrix(entry):
+    node, obj, extra, post = entry
+    matrix = extra @ object_local_matrix(obj)
+    if post is not None:
+        matrix = matrix @ post
+    return matrix
+
+
+def matrices_close(a, b):
+    return all(abs(a[r][c] - b[r][c]) < 1e-5
+               for r in range(4) for c in range(4))
 
 
 settings = None
@@ -103,15 +117,28 @@ class NitroBCA():
         for node in self.model.nodes:
             self.find_animation(node.index)
 
-        for obj in bpy.context.view_layer.objects:
-            if obj.type != 'ARMATURE':
-                continue
-            scene = bpy.context.scene
-            mtxs = []
-            frame_old = scene.frame_current
-            for frame in range(scene.frame_start, scene.frame_end + 1):
-                scene.frame_set(frame)
+        scene = bpy.context.scene
+        frames = range(scene.frame_start, scene.frame_end + 1)
+        self.info.set_frame_size(len(frames))
 
+        armatures = [obj for obj in bpy.context.view_layer.objects
+                     if obj.type == 'ARMATURE']
+        tracked = [entry for entry in self.model.object_nodes
+                   if entry[0] in self.model.nodes]
+        tracked_objects = {entry[1] for entry in tracked}
+        untracked = [obj for obj in bpy.context.view_layer.objects
+                     if obj.type in ('MESH', 'EMPTY', 'ARMATURE')
+                     and obj not in tracked_objects
+                     and is_transform_animated(obj)]
+
+        bone_mtxs = {obj: [] for obj in armatures}
+        object_mtxs = [[] for _ in tracked]
+        untracked_mtxs = [[] for _ in untracked]
+        frame_old = scene.frame_current
+        for frame in frames:
+            scene.frame_set(frame)
+
+            for obj in armatures:
                 transforms = {}
                 for pose in obj.pose.bones:
                     transform = pose.matrix.copy()
@@ -119,14 +146,35 @@ class NitroBCA():
                         inv = pose.parent.matrix.inverted()
                         transform = inv @ transform
                     transforms[pose.bone.name] = transform
-                mtxs.append(transforms)
+                bone_mtxs[obj].append(transforms)
 
                 # Althought this was used in the sm64ds plugin, it doesn't work. You need to inverse multiply it with the parent logically. mtxs.append([b.matrix.copy() for b in obj.pose.bones])
-            scene.frame_set(frame_old)
 
-            self.info.set_frame_size(len(mtxs))
-            for i, bone in enumerate(obj.data.bones):
-                self.process_bone(bone, [m[bone.name] for m in mtxs])
+            for mtxs, entry in zip(object_mtxs, tracked):
+                mtxs.append(object_node_matrix(entry))
+            for mtxs, obj in zip(untracked_mtxs, untracked):
+                mtxs.append(obj.matrix_world.copy())
+        scene.frame_set(frame_old)
+
+        for obj in armatures:
+            for bone in obj.data.bones:
+                self.process_bone(
+                    bone, [m[bone.name] for m in bone_mtxs[obj]])
+
+        for entry, mtxs in zip(tracked, object_mtxs):
+            if all(matrices_close(m, mtxs[0]) for m in mtxs):
+                continue
+            self.process_node(entry[0], mtxs)
+
+        for obj, mtxs in zip(untracked, untracked_mtxs):
+            if all(matrices_close(m, mtxs[0]) for m in mtxs):
+                continue
+            self.model.warn(
+                f"'{obj.name}' moves in the animation, but it has no node "
+                "of its own in the exported model, so that movement isn't "
+                "in the .ica file. Use 'One per object' node creation, or "
+                "parent it to a bone and animate the bone instead."
+            )
 
         # Set the proper data for each non-animated node.
         for animation in self.animations:
@@ -162,7 +210,9 @@ class NitroBCA():
                     animation.set_reference(key, result[0], result[1], 1)
 
     def process_bone(self, bone, transforms):
-        node = self.model.find_node(bone.name)
+        self.process_node(self.model.find_node(bone.name), transforms)
+
+    def process_node(self, node, transforms):
         animation = self.find_animation(node.index)
 
         mag = self.model.settings['imd_magnification']
@@ -173,12 +223,11 @@ class NitroBCA():
 
         # Get frames.
         for transform in transforms:
-            scale = transform.to_scale()
+            scale, rotate = scale_and_rotation(transform)
             scales['scale_x'].append(round(scale[0], 6))
             scales['scale_y'].append(round(scale[1], 6))
             scales['scale_z'].append(round(scale[2], 6))
 
-            rotate = transform.to_euler('XYZ')
             rotations['rotate_x'].append(round(degrees(rotate[0]), 6))
             rotations['rotate_y'].append(round(degrees(rotate[1]), 6))
             rotations['rotate_z'].append(round(degrees(rotate[2]), 6))

@@ -1,6 +1,6 @@
 import bpy
 import xml.etree.ElementTree as ET
-from .nns_model import NitroModel
+from .nns_model import NitroModel, nitro_texture_path
 import os
 
 # This is only imported to fix access to fcurves in the process_action function.
@@ -57,6 +57,15 @@ class NitroTXPImagePalette:
         if name:
             return self.find_palette(name)
         return 0 if self.palettes else -1
+
+
+def pattern_texture(model, material, ref):
+    if ref.image is None:
+        raise ValueError(
+            f"The material '{material.name}' has an empty entry in its "
+            "texture pattern list. Pick an image for it, or remove it."
+        )
+    return model.find_texture(nitro_texture_path(ref.image, material.name))
 
 
 class NitroTXPData:
@@ -120,8 +129,7 @@ class NitroTXP:
 
     def set_static_data(self, material, model):
         ref = material.nns_texframe_reference[0]
-        path = os.path.realpath(bpy.path.abspath(ref.image.filepath))
-        tex = model.find_texture(path)
+        tex = pattern_texture(model, material, ref)
 
         id_tex = self.imgPlt.find_image(tex.name)
         id_plt = self.imgPlt.find_texture_palette(tex)
@@ -146,10 +154,8 @@ class NitroTXP:
 
                             refs = material.nns_texframe_reference
                             id_tex = min(max(int(evaluation), 0), len(refs) - 1)
-                            tex = refs[id_tex]
-                            path = os.path.realpath(
-                                bpy.path.abspath(tex.image.filepath))
-                            tex_name = model.find_texture(path)
+                            tex_name = pattern_texture(
+                                model, material, refs[id_tex])
 
                             id_tex = self.imgPlt.find_image(tex_name.name)
                             material_imgPattern.append(id_tex)
@@ -173,8 +179,7 @@ class NitroTXP:
 
         for ref in material.nns_texframe_reference:
 
-            path = os.path.realpath(bpy.path.abspath(ref.image.filepath))
-            texName = model.find_texture(path)
+            texName = pattern_texture(model, material, ref)
             self.imgPlt.find_image(texName.name)
             self.imgPlt.find_texture_palette(texName)
 

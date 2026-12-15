@@ -170,6 +170,10 @@ def get_all_max_min():
         min_p.z = min(min_p.z, max_min['min'].z)
         min_p.z = min(min_p.z, max_min['max'].z)
 
+    if min_p.x > max_p.x:
+        min_p = Vector((0.0, 0.0, 0.0))
+        max_p = Vector((0.0, 0.0, 0.0))
+
     return {
         'min': min_p,
         'max': max_p

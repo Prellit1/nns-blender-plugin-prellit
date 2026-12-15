@@ -10,16 +10,16 @@ def bake_primitive_transform(prim, mtx):
     data. Used when a mesh doesn't get its own node (bones-only node
     mode) there's nowhere else for its own position/rotation/scale to
     live once the node is gone, so it gets applied to the raw vertex data
-    instead. Normals go through the matrix's rotation only (via
-    to_quaternion(), the same approach already used for skinning normals
-    elsewhere in this plugin), so scale on the object doesn't skew them.
+    instead.
     """
-    quat = mtx.to_quaternion()
+    normal_mtx = mtx.to_3x3().inverted_safe().transposed()
     for i in range(len(prim.positions)):
+        if prim.groups[i] != -1:
+            continue
         p = mtx @ prim.positions[i].to_vector()
         prim.positions[i] = VecFx32().from_vector(p)
 
-        n = quat @ prim.normals[i].to_vector()
+        n = normal_mtx @ prim.normals[i].to_vector()
         prim.normals[i] = vector_to_vecfx10(n.normalized())
 
 
@@ -400,7 +400,8 @@ class Primitive():
     Raw representation of blender data into a primitive used
     for stripping.
     """
-    def __init__(self, obj=None, polygon=None):
+    def __init__(self, obj=None, polygon=None, flip=False,
+                 deform_groups=None):
         if obj is None and polygon is None:
             self.type = 'illegal'
             self.positions = []
@@ -435,7 +436,10 @@ class Primitive():
         self.material_index = get_global_mat_index(
             obj, polygon.material_index)
 
-        vertices = [v.co for v in obj.data.vertices.values()]
+        vertices = obj.data.vertices
+        loop_indices = list(polygon.loop_indices)
+        if flip:
+            loop_indices.reverse()
 
         if len(polygon.loop_indices) == 3:
             self.type = 'triangles'
@@ -457,19 +461,22 @@ class Primitive():
             if len(obj.data.vertex_colors) > 0:
                 use_colors = True
 
-        for idx in polygon.loop_indices:
+        for idx in loop_indices:
             # Get vertex and convert it to VecFx32.
             vertex_index = obj.data.loops[idx].vertex_index
-            vecfx32 = VecFx32().from_floats(vertices[vertex_index])
+            vecfx32 = VecFx32().from_floats(vertices[vertex_index].co)
 
             # Store position.
             self.positions.append(vecfx32)
 
-            groups = obj.data.vertices[vertex_index].groups
+            groups = vertices[vertex_index].groups
+            if deform_groups is not None:
+                groups = [g for g in groups if g.group in deform_groups]
+            groups = [g for g in groups if g.weight > 1e-6]
             best = max(groups, key=lambda g: g.weight, default=None)
-            if best is not None and best.weight > 1e-6:
+            if best is not None:
                 self.groups.append(best.group)
-                self.weights.append(best.weight)
+                self.weights.append(best.weight if len(groups) > 1 else 1.0)
             else:
                 self.groups.append(-1)
                 self.weights.append(1.0)

@@ -1,3 +1,6 @@
+import os
+
+
 def read_tga_header(f):
     return {
         'id_field_length': int.from_bytes(f.read(1), byteorder='little'),
@@ -75,13 +78,34 @@ def read_nitro_tga_data(f, offset):
             }
 
 
+class NitroTgaError(ValueError):
+    pass
+
+
 def read_nitro_tga(path):
+    name = os.path.basename(path)
     with open(path, "rb") as f:
         header = read_tga_header(f)
-        nitro_tga_id = read_nitro_tga_id(f)
-        nitro_data = read_nitro_tga_data(f, nitro_tga_id['nitro_data_offset'])
-
-        f.close()
+        signature = f.read(7)
+        f.seek(18)
+        if header['id_field_length'] < 20 or signature != b'NNS_Tga':
+            raise NitroTgaError(
+                f"'{name}' is a normal TGA file, not a Nitro TGA. The DS "
+                "needs Nitro TGA textures, so convert it with NitroPaint "
+                "or Optpix first."
+            )
+        try:
+            nitro_tga_id = read_nitro_tga_id(f)
+            nitro_data = read_nitro_tga_data(
+                f, nitro_tga_id['nitro_data_offset'])
+        except (UnicodeDecodeError, UnboundLocalError, ValueError):
+            nitro_data = None
+        if nitro_data is None:
+            raise NitroTgaError(
+                f"'{name}' starts like a Nitro TGA, but its Nitro data is "
+                "damaged or incomplete. Convert it again with NitroPaint "
+                "or Optpix."
+            )
 
     return {
         'header': header,

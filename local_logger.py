@@ -12,7 +12,7 @@ def create_log(filepath, can_log):
     _can_log = can_log
     if can_log:
         _logger_filepath = filepath + '.log'
-        _log_file = open(_logger_filepath, 'w+')
+        _log_file = open(_logger_filepath, 'w+', encoding='utf-8')
 
 
 def close_log():

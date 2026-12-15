@@ -75,10 +75,104 @@ def unique_name(name, used, limit):
         number += 1
 
 
+def scale_and_rotation(matrix):
+    mtx3 = matrix.to_3x3()
+    if mtx3.determinant() < 0:
+        positive = mtx3 @ Matrix.Diagonal((-1.0, 1.0, 1.0))
+        scale = positive.to_scale()
+        scale.x = -scale.x
+        return scale, positive.to_euler('XYZ')
+    return mtx3.to_scale(), mtx3.to_euler('XYZ')
+
+
+def parent_bone_of(obj):
+    if (obj.parent is not None and obj.parent.type == 'ARMATURE'
+            and obj.parent_type == 'BONE'):
+        return obj.parent.pose.bones.get(obj.parent_bone)
+    return None
+
+
 def object_local_matrix(obj):
     if obj.parent is None:
         return obj.matrix_basis.copy()
-    return obj.parent.matrix_world.inverted_safe() @ obj.matrix_world
+    parent_mtx = obj.parent.matrix_world
+    pose_bone = parent_bone_of(obj)
+    if pose_bone is not None:
+        parent_mtx = parent_mtx @ pose_bone.matrix
+    return parent_mtx.inverted_safe() @ obj.matrix_world
+
+
+TRANSFORM_PATHS = {
+    'location', 'rotation_euler', 'rotation_quaternion',
+    'rotation_axis_angle', 'scale', 'delta_location',
+    'delta_rotation_euler', 'delta_rotation_quaternion', 'delta_scale',
+}
+
+
+def action_fcurves(id_data, action):
+    if bpy.app.version < (5, 0, 0):
+        return list(action.fcurves)
+    from bpy_extras import anim_utils
+    anim_data = id_data.animation_data
+    slot = getattr(anim_data, 'action_slot', None) if anim_data else None
+    slots = [slot] if slot is not None else list(action.slots)
+    curves = []
+    for slot in slots:
+        channelbag = anim_utils.action_get_channelbag_for_slot(action, slot)
+        if channelbag is not None:
+            curves.extend(channelbag.fcurves)
+    return curves
+
+
+def is_transform_animated(obj):
+    if len(obj.constraints) > 0:
+        return True
+    anim = obj.animation_data
+    if anim is None:
+        return False
+    curves = list(anim.drivers)
+    actions = [anim.action] if anim.action is not None else []
+    for track in anim.nla_tracks:
+        actions.extend(s.action for s in track.strips if s.action is not None)
+    for action in actions:
+        curves.extend(action_fcurves(obj, action))
+    return any(c.data_path in TRANSFORM_PATHS for c in curves)
+
+
+def deforming_armatures(obj):
+    armatures = []
+    for modifier in obj.modifiers:
+        if (modifier.type == 'ARMATURE' and modifier.object is not None
+                and modifier.object.type == 'ARMATURE'
+                and modifier.use_vertex_groups
+                and modifier.object not in armatures):
+            armatures.append(modifier.object)
+    if (obj.parent is not None and obj.parent.type == 'ARMATURE'
+            and obj.parent_type == 'ARMATURE'
+            and obj.parent not in armatures):
+        armatures.append(obj.parent)
+    return armatures
+
+
+def deform_group_armatures(obj):
+    result = {}
+    armatures = deforming_armatures(obj)
+    for group in obj.vertex_groups:
+        for armature in armatures:
+            bone = armature.data.bones.get(group.name)
+            if bone is not None and bone.use_deform:
+                result[group.index] = armature
+                break
+    return result
+
+
+class EvaluatedObject():
+    def __init__(self, obj, mesh):
+        self.original = obj
+        self.data = mesh
+
+    def __getattr__(self, name):
+        return getattr(self.original, name)
 
 
 def force_apply_object_transform(obj):
@@ -151,6 +245,46 @@ def sort_by_node_id(items, get_id, get_label=None):
     return sorted(items, key=sort_key)
 
 
+def nitro_texture_path(image, material_name):
+    label = f"The material '{material_name}' uses the image '{image.name}'"
+    if image.source in ('GENERATED', 'VIEWER') or not image.filepath:
+        raise ValueError(
+            f"{label}, which isn't saved as a file. Save it as a Nitro "
+            "TGA file (NitroPaint or Optpix can make one) and use that "
+            "instead."
+        )
+    path = os.path.realpath(
+        bpy.path.abspath(image.filepath, library=image.library))
+    if os.path.splitext(path)[1].lower() != '.tga':
+        raise ValueError(
+            f"{label} ({os.path.basename(path)}), which isn't a Nitro TGA "
+            "file. The DS needs Nitro TGA textures, so convert it with "
+            "NitroPaint or Optpix first."
+        )
+    if not os.path.isfile(path):
+        if image.packed_file is not None:
+            raise ValueError(
+                f"{label}, which is packed inside the .blend file but "
+                f"isn't on disk at {path}. Use File > External Data > "
+                "Unpack Resources so the file exists, then export again."
+            )
+        raise ValueError(
+            f"{label}, but its file isn't there anymore: {path}. Put the "
+            "file back, or pick the texture again in the material."
+        )
+    return path
+
+
+def load_texture(model, image, material_name):
+    path = nitro_texture_path(image, material_name)
+    try:
+        return model.find_texture(path)
+    except nns_tga.NitroTgaError as error:
+        raise ValueError(
+            f"The material '{material_name}' can't be exported: {error}"
+        ) from None
+
+
 class NitroModelInfo():
     def __init__(self):
         self.pos_scale = 0
@@ -184,12 +318,7 @@ class NitroModelTexture():
         self.name = str(os.path.splitext(os.path.basename(path))[0])[0:15]
 
         # Load Nitro TGA Data from path
-        tga = None
-        try:
-            tga = nns_tga.read_nitro_tga(path)
-        except UnicodeDecodeError as error:
-            error.reason = f"{path} is not a valid Nitro TGA"
-            raise error
+        tga = nns_tga.read_nitro_tga(path)
 
         # Set TexImage properties
         self.format = tga['nitro_data']['tex_format']
@@ -297,52 +426,28 @@ class NitroModelMaterial():
                  for x in material.nns_emission])
             if material.nns_image is not None \
                     and "tx" in material.nns_mat_type:
-
-                path,extension = get_filepath_and_extension(material.nns_image)
-
-                if extension.lower() == '.tga':
-                    texture = model.find_texture(path)
-                    self.image_idx = texture.index
-                    self.palette_idx = texture.palette_idx
-                else: 
-                    # Prevents confusion due to non-tga textures not generating any texture data
-                    raise Exception(f"{path} is not a Nitro TGA file")
+                texture = load_texture(model, material.nns_image, self.name)
+                self.image_idx = texture.index
+                self.palette_idx = texture.palette_idx
 
                 for texframe in material.nns_texframe_reference:
-
-                    path_tx, extension_tx = get_filepath_and_extension(texframe.image)
-
-                    if extension_tx.lower() == '.tga':
-                        model.find_texture(path_tx)
-                    else: 
-                        # Prevents confusion due to non-tga textures not generating any texture data
-                        raise Exception(f"{path_tx} is not a Nitro TGA file")
+                    if texframe.image is not None:
+                        load_texture(model, texframe.image, self.name)
 
             elif ("tx" in material.nns_mat_type
-                    and material.nns_texframe_reference):
+                    and any(ref.image is not None
+                            for ref in material.nns_texframe_reference)):
                 # The base "Texture" field (main material tab) is empty, but the Texture Pattern tab (used for .itp texture pattern animation) has entries. Previously this left image_idx at -1, flagging the material as texture-less even though textures exist for it. so the model would render untextured in-game. Use the first texture pattern entry as the base/display texture instead: that's what the material should show before any pattern animation kicks in, or permanently if this material has no animation on it at all.
-                first_tex = material.nns_texframe_reference[0]
-                first_path, first_ext = get_filepath_and_extension(
-                    first_tex.image)
-
-                if first_ext.lower() == '.tga':
-                    texture = model.find_texture(first_path)
-                    self.image_idx = texture.index
-                    self.palette_idx = texture.palette_idx
-                else:
-                    raise Exception(
-                        f"{first_path} is not a Nitro TGA file")
+                first_tex = next(
+                    ref for ref in material.nns_texframe_reference
+                    if ref.image is not None)
+                texture = load_texture(model, first_tex.image, self.name)
+                self.image_idx = texture.index
+                self.palette_idx = texture.palette_idx
 
                 for texframe in material.nns_texframe_reference:
-
-                    path_tx, extension_tx = get_filepath_and_extension(
-                        texframe.image)
-
-                    if extension_tx.lower() == '.tga':
-                        model.find_texture(path_tx)
-                    else:
-                        raise Exception(
-                            f"{path_tx} is not a Nitro TGA file")
+                    if texframe.image is not None:
+                        load_texture(model, texframe.image, self.name)
 
         else:
             # For now let's use PrincipledBSDF to get the color and image.
@@ -360,18 +465,9 @@ class NitroModelMaterial():
 
             tex_wrap = getattr(wrap, 'base_color_texture', None)
             if tex_wrap is not None and tex_wrap.image is not None:
-                
-                path = os.path.realpath(bpy.path.abspath(
-                    tex_wrap.image.filepath, library=tex_wrap.image.library))
-                _, extension = os.path.splitext(path)
-
-                if extension.lower() == '.tga':
-                    texture = model.find_texture(path)
-                    self.image_idx = texture.index
-                    self.palette_idx = texture.palette_idx
-                else: 
-                    # Prevents confusion due to non-tga textures not generating any texture data
-                    raise Exception(f"{path} is not a Nitro TGA file")
+                texture = load_texture(model, tex_wrap.image, self.name)
+                self.image_idx = texture.index
+                self.palette_idx = texture.palette_idx
 
 
 class NitroModelMatrix():
@@ -516,18 +612,10 @@ class NitroModelMtxPrim():
 
                 weight = prim.weights[idx]
                 if abs(weight - round(weight)) > 0.001:
-                    warning = (
-                        f"Vertex on '{obj.name}' is weighted "
-                        f"{weight:.3f} to vertex group '{name}', not 0 "
-                        "or 1. The DS can't blend a vertex between "
-                        "bones, so it'll be exported fully rigid to "
-                        "this bone instead, which can look different "
-                        "in-game (most visible at a joint) than the "
-                        "smooth blend shown in Blender. Exporting "
-                        "anyway."
-                    )
-                    logger.log(warning, debug_only=False)
-                    model.warnings.append(warning)
+                    position = prim.positions[idx]
+                    blended = model.blended.setdefault(
+                        obj.name, [weight, name, set()])
+                    blended[2].add((position.x, position.y, position.z))
             else:
                 matrix = model.find_matrix_by_node_name(display_node.name)
 
@@ -701,10 +789,10 @@ class NitroModelNode():
         self.quad_size = 0
 
     def set_scale_rot_trans(self, mag):
-        euler = self.mtx.to_euler('XYZ')
+        scale, euler = scale_and_rotation(self.mtx)
         self.rotate = [decimal.Decimal(math.degrees(e)) for e in euler]
         self.translate = self.mtx.to_translation() * mag
-        self.scale = self.mtx.to_scale()
+        self.scale = scale
 
     def collect_statistics(self, model):
         for display in self.displays:
@@ -756,6 +844,9 @@ class NitroModel():
         self.settings = settings
         # Array with primitives and their objects.
         self.primitives = []
+        self.object_nodes = []
+        self._temp_meshes = []
+        self.blended = {}
 
         # Name of the always-present top-level node. Used to be hardcoded to 'root_scene' everywhere, now it's user-configurable (someone exporting several models wants a way to tell them apart at a glance instead of every single one showing "root_scene").
         self.root_name = settings.get('imd_root_name') or 'root_scene'
@@ -787,6 +878,17 @@ class NitroModel():
                 mtx_prim.primitives.sort(key=lambda x: x.sort_key)
         for node in self.nodes:
             node.collect_statistics(self)
+
+        for obj_name, (weight, group, vertices) in self.blended.items():
+            self.warn(
+                f"{len(vertices)} vertices on '{obj_name}' are blended "
+                "between two or more bones (for example weighted "
+                f"{weight:.3f} to '{group}'). The DS can't blend a vertex "
+                "between bones, so each one is exported fully rigid to "
+                "its strongest bone instead, which can look different "
+                "in-game (most visible at a joint) than the smooth blend "
+                "shown in Blender. Exporting anyway."
+            )
 
         self._apply_material_order()
 
@@ -985,6 +1087,9 @@ class NitroModel():
             ).to_matrix().to_4x4()
             child.mtx = root_mtx @ child.mtx
             child.set_scale_rot_trans(self.settings['imd_magnification'])
+            for entry in self.object_nodes:
+                if entry[0] is child:
+                    entry[2] = root_mtx @ entry[2]
             child.displays = root.displays + child.displays
             child.parent = -1
             self._discard_node(root)
@@ -1104,22 +1209,36 @@ class NitroModel():
         compress = self.settings['imd_compress_nodes'] in ['unite', 'unite_combine']
         for item in self.primitives:
             obj = item['obj']
+            deform = item.get('deform', {})
             if compress:
                 obj_transform = axis_transform @ obj.matrix_world
-                obj_quat = obj_transform.to_quaternion()
+                obj_normal = obj_transform.to_3x3().inverted_safe().transposed()
+            skin = {}
+
+            def skin_matrix(group):
+                if group not in skin:
+                    name = obj.vertex_groups[group].name
+                    matrix = self.find_matrix_by_node_name(name)
+                    to_bone = matrix.transform.inverted()
+                    armature = deform.get(group)
+                    if armature is not None:
+                        to_bone = (to_bone
+                                   @ armature.matrix_world.inverted_safe()
+                                   @ obj.matrix_world)
+                    skin[group] = (
+                        to_bone,
+                        to_bone.to_3x3().inverted_safe().transposed())
+                return skin[group]
+
             for primitive in item['primitives']:
                 for idx in range(len(primitive.positions)):
                     vertex = primitive.positions[idx].to_vector()
                     if compress:
                         vertex = obj_transform @ vertex
                     else:
-                        matrix = None
                         group = primitive.groups[idx]
                         if group != -1:
-                            name = obj.vertex_groups[group].name
-                            matrix = self.find_matrix_by_node_name(name)
-                        if matrix:
-                            vertex = matrix.transform.inverted() @ vertex
+                            vertex = skin_matrix(group)[0] @ vertex
                     vertex = vertex * self.settings['imd_magnification']
                     self.info.add(vertex)
                     vecfx32_vertex = VecFx32().from_vector(vertex)
@@ -1127,16 +1246,13 @@ class NitroModel():
                 for idx in range(len(primitive.normals)):
                     if compress:
                         normal = primitive.normals[idx].to_vector()
-                        normal = obj_quat @ normal
+                        normal = (obj_normal @ normal).normalized()
                         primitive.normals[idx] = vector_to_vecfx10(normal)
                     else:
                         group = primitive.groups[idx]
                         if group != -1:
-                            name = obj.vertex_groups[group].name
-                            matrix = self.find_matrix_by_node_name(name)
                             normal = primitive.normals[idx].to_vector()
-                            quat = matrix.transform.inverted().to_quaternion()
-                            normal = quat @ normal
+                            normal = (skin_matrix(group)[1] @ normal).normalized()
                             primitive.normals[idx] = vector_to_vecfx10(normal)
 
     def process_children(self, parent, objs, extra_mtx=None):
@@ -1182,7 +1298,17 @@ class NitroModel():
         or more than one (a pass-through object's own children get
         spliced directly into the caller's sibling list, in its place).
         """
+        if obj.instance_type == 'COLLECTION' and obj.instance_collection:
+            self.warn(
+                f"'{obj.name}' shows the collection "
+                f"'{obj.instance_collection.name}' as an instance. "
+                "Instances aren't exported, only the object itself. Use "
+                "Object > Apply > Make Instances Real if the instanced "
+                "objects should be in the model."
+            )
+
         if obj.type not in ['EMPTY', 'ARMATURE', 'MESH']:
+            self._warn_unexported_geometry(obj)
             combined_mtx = extra_mtx @ object_local_matrix(obj)
             result = []
             for child in sort_by_node_id(
@@ -1235,11 +1361,21 @@ class NitroModel():
                 and is_identity_matrix(object_local_matrix(obj)))
 
             # If the armature isn't at the origin yet, and there's no pass-through ancestor transform in the way (force-applying the armature's own transform can't fix an ancestor's), try applying its transform with Blender's own operator instead of just giving up on dropping its node. This is the the user is supposed to apply transforms anyway case: rather than requiring that as manual prep work, do it for them.
+            if is_transform_animated(obj):
+                want_to_skip = False
             if (want_to_skip and not already_identity
                     and is_identity_matrix(extra_mtx)
+                    and obj.data.users == 1
                     and self.settings.get(
                         'imd_force_apply_transforms', True)):
-                force_apply_object_transform(obj)
+                try:
+                    force_apply_object_transform(obj)
+                except RuntimeError as error:
+                    logger.log(
+                        f"Couldn't apply the transform of '{obj.name}', "
+                        f"so it keeps its own node: {error}",
+                        debug_only=False,
+                    )
                 already_identity = is_identity_matrix(object_local_matrix(obj))
 
             if want_to_skip and already_identity:
@@ -1253,7 +1389,7 @@ class NitroModel():
 
                 children = []
                 for child in sort_by_node_id(
-                        obj.children,
+                        self._attach_bone_children(obj),
                         lambda o: getattr(o, 'nns_node_id', -1)):
                     children.extend(
                         self._process_object(parent, child, extra_mtx))
@@ -1276,6 +1412,16 @@ class NitroModel():
         # Transform, is equal for all objects. Also store the matrix for culling and merging.
         node.mtx = extra_mtx @ object_local_matrix(obj)
         node.set_scale_rot_trans(self.settings['imd_magnification'])
+        object_node = [node, obj, extra_mtx.copy(), None]
+        self.object_nodes.append(object_node)
+        if any(abs(s) < 1e-6 for s in node.scale):
+            self.warn(
+                f"'{obj.name}' has a scale of 0 on at least one axis "
+                "(maybe from a parent). g3dcvtr can't convert a node like "
+                "that and stops with an 'out of fx32's range' error. Apply "
+                "the scale (Ctrl+A > Scale) or give it a small non-zero "
+                "scale."
+            )
 
         if obj.type == 'EMPTY':
             children = self.process_children(node, obj.children)
@@ -1293,7 +1439,8 @@ class NitroModel():
             bones = self.process_bones(node, root_bones)
 
             # Process children and add bones.
-            children = self.process_children(node, obj.children)
+            children = self.process_children(
+                node, self._attach_bone_children(obj))
 
             if bones:
                 if children:
@@ -1313,6 +1460,7 @@ class NitroModel():
                 # Not sure if this is a good fix.
                 mtx = Matrix.Rotation(math.radians(-90), 4, 'X')
                 node.mtx = node.mtx @ mtx
+                object_node[3] = mtx
                 node.set_scale_rot_trans(self.settings['imd_magnification'])
             self.process_mesh(node, obj)
             children = self.process_children(node, obj.children)
@@ -1321,6 +1469,57 @@ class NitroModel():
 
         node.parent = parent.index
         return [node]
+
+    def _warn_unexported_geometry(self, obj):
+        kinds = {'CURVE': 'curve', 'FONT': 'text', 'SURFACE': 'surface',
+                 'META': 'metaball'}
+        if obj.type not in kinds:
+            return
+        evaluated = obj.evaluated_get(bpy.context.evaluated_depsgraph_get())
+        try:
+            mesh = evaluated.to_mesh()
+        except RuntimeError:
+            return
+        has_faces = mesh is not None and len(mesh.polygons) > 0
+        evaluated.to_mesh_clear()
+        if has_faces:
+            self.warn(
+                f"'{obj.name}' is a {kinds[obj.type]} object. Only mesh "
+                "objects are exported, so it was left out. Convert it to "
+                "a mesh (Object > Convert > Mesh) if it should be in the "
+                "model."
+            )
+
+    def _attach_bone_children(self, armature):
+        remaining = []
+        for child in sort_by_node_id(
+                armature.children, lambda o: getattr(o, 'nns_node_id', -1)):
+            pose_bone = parent_bone_of(child)
+            bone_node = None
+            if pose_bone is not None:
+                bone_node = self._node_by_name.get(pose_bone.name)
+            if bone_node is None or bone_node.kind != 'joint':
+                remaining.append(child)
+                continue
+            nodes = self._process_object(
+                bone_node, child, Matrix.Identity(4))
+            self._append_children(bone_node, nodes)
+        return remaining
+
+    def _append_children(self, parent, nodes):
+        if not nodes:
+            return
+        for before, after in zip(nodes, nodes[1:]):
+            before.brother_next = after.index
+            after.brother_prev = before.index
+        if parent.child == -1:
+            parent.child = nodes[0].index
+            return
+        last = self.find_node_by_index(parent.child)
+        while last.brother_next != -1:
+            last = self.find_node_by_index(last.brother_next)
+        last.brother_next = nodes[0].index
+        nodes[0].brother_prev = last.index
 
     def process_bones(self, parent, bones):
         bones = sort_by_node_id(
@@ -1367,6 +1566,22 @@ class NitroModel():
     def process_mesh(self, node, obj, bake_mtx=None):
         primitives = []
 
+        deform = deform_group_armatures(obj)
+        united = self.settings['imd_compress_nodes'] in [
+            'unite', 'unite_combine']
+        for armature in set(deform.values()):
+            if (not united and bpy.context.view_layer.objects.get(
+                    armature.name) is None):
+                raise ValueError(
+                    f"'{obj.name}' is deformed by the armature "
+                    f"'{armature.name}', but that armature isn't part of "
+                    "the export (its collection is probably excluded, or "
+                    "it's in another view layer). Include the armature, "
+                    f"or remove the Armature modifier from '{obj.name}'."
+                )
+        obj = self.mesh_source(obj)
+        flip = obj.matrix_world.determinant() < 0
+
         # fix copied from fast64 repo, in blender version 4.1 func was removed, in 4.1+ normals are always calculated
         if bpy.app.version < (4, 1, 0):
             obj.data.calc_normals_split()
@@ -1378,31 +1593,41 @@ class NitroModel():
         needs_baking = (
             bake_mtx is not None and not is_identity_matrix(bake_mtx))
 
+        skipped = 0
         for polygon in obj.data.polygons:
             if len(polygon.loop_indices) < 3:
                 logger.log("Polygon is a line. Skipped.")
                 continue
             index = get_global_mat_index(obj, polygon.material_index)
             if index == -1:
-                logger.log("Polygon doesn't have material. Skipped.")
+                skipped += 1
                 continue
 
-            prim = Primitive(obj, polygon)
-
-            if needs_baking:
-                bake_primitive_transform(prim, bake_mtx)
+            prim = Primitive(obj, polygon, flip, set(deform))
 
             # Real hardware doesn't support n-gons at all, so those always get triangulated (using Blender's own polygon tessellation, which handles concave n-gons correctly). Quads are left untouched by default even if they're not flat. whether to auto-fix those is the person's call, made with "Triangulate non-planar quads" above, since changing quads without being asked isn't something this addon should just do on its own.
             if prim.vertex_count > 4:
-                primitives.extend(triangulate_primitive(prim))
+                pieces = triangulate_primitive(prim)
                 logger.log(f"Ngon triangulated ({prim.vertex_count} sides).")
             elif (prim.vertex_count == 4 and triangulate_quads
                     and not is_quad_flat(
                         obj, polygon, flatness_tolerance)):
-                primitives.extend(triangulate_primitive(prim))
+                pieces = triangulate_primitive(prim)
                 logger.log("Non-planar quad triangulated.")
             else:
-                primitives.append(prim)
+                pieces = [prim]
+
+            if needs_baking:
+                for piece in pieces:
+                    bake_primitive_transform(piece, bake_mtx)
+            primitives.extend(pieces)
+
+        if skipped:
+            self.warn(
+                f"{skipped} face(s) of '{obj.name}' have no material, so "
+                "they were left out of the model. Give them a material if "
+                "they should be exported."
+            )
 
         if self.settings['imd_use_primitive_strip']:
             quad_stripper = QuadStripper()
@@ -1414,8 +1639,45 @@ class NitroModel():
         self.primitives.append({
             'obj': obj,
             'node': node,
-            'primitives': primitives
+            'primitives': primitives,
+            'deform': deform,
         })
+
+    def warn(self, message):
+        logger.log(message, debug_only=False)
+        self.warnings.append(message)
+
+    def mesh_source(self, obj):
+        if not self.settings.get('imd_apply_modifiers', True):
+            return obj
+        modifiers = [m for m in obj.modifiers
+                     if m.type != 'ARMATURE' and m.show_viewport]
+        if not modifiers and obj.data.shape_keys is None:
+            return obj
+        armatures = {m.object for m in obj.modifiers
+                     if m.type == 'ARMATURE' and m.object is not None
+                     and m.object.type == 'ARMATURE'}
+        if (obj.parent is not None and obj.parent.type == 'ARMATURE'
+                and obj.parent_type == 'ARMATURE'):
+            armatures.add(obj.parent)
+        posed = [a for a in armatures if a.data.pose_position != 'REST']
+        for armature in posed:
+            armature.data.pose_position = 'REST'
+        try:
+            depsgraph = bpy.context.evaluated_depsgraph_get()
+            mesh = bpy.data.meshes.new_from_object(
+                obj.evaluated_get(depsgraph),
+                preserve_all_data_layers=True, depsgraph=depsgraph)
+        finally:
+            for armature in posed:
+                armature.data.pose_position = 'POSE'
+        self._temp_meshes.append(mesh)
+        return EvaluatedObject(obj, mesh)
+
+    def free_temp_meshes(self):
+        for mesh in self._temp_meshes:
+            bpy.data.meshes.remove(mesh)
+        self._temp_meshes = []
 
     def add_palette(self, name, data, size):
         if any(p.name == name and p.data != data for p in self.palettes):

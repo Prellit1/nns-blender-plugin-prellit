@@ -1,7 +1,7 @@
 import os
 import math
 import decimal
-from mathutils import Matrix
+from mathutils import Euler, Matrix
 import bpy
 from bpy_extras import node_shader_utils
 from bpy_extras.io_utils import axis_conversion
@@ -953,19 +953,25 @@ class NitroModel():
         root = self.find_node(self.root_name)
         while True:
             node = self.get_childless_node()
-            if node is not None:
-                root.displays = node.displays
-                self.remove_node(node)
-            else:
+            if node is None or node is root:
                 break
+            root.displays.extend(node.displays)
+            self.remove_node(node)
         child = self.find_node_by_index(root.child)
-        if child.brother_next == -1:
-            mtx = Matrix.Rotation(math.radians(-90), 4, 'X')
-            child.mtx = mtx @ child.mtx
+        if (child is not None and child.brother_next == -1
+                and child.mtx is not None
+                and not self.node_has_matrix(root)):
+            root_mtx = Euler(
+                [math.radians(float(a)) for a in root.rotate], 'XYZ'
+            ).to_matrix().to_4x4()
+            child.mtx = root_mtx @ child.mtx
             child.set_scale_rot_trans(self.settings['imd_magnification'])
-            child.displays = root.displays
+            child.displays = root.displays + child.displays
             child.parent = -1
             self._discard_node(root)
+        for node in self.nodes:
+            for index, display in enumerate(node.displays):
+                display.index = index
         self._compact_node_indices()
 
     def _compact_node_indices(self):
@@ -1240,7 +1246,7 @@ class NitroModel():
                     debug_only=False,
                 )
 
-        node = self.find_node(obj.name)
+        node = self.create_named_node(obj.name)
 
         # Transform, is equal for all objects. Also store the matrix for culling and merging.
         node.mtx = extra_mtx @ obj.matrix_basis
@@ -1298,7 +1304,7 @@ class NitroModel():
         brothers = []
 
         for bone in bones:
-            node = self.find_node(bone.name)
+            node = self.create_named_node(bone.name)
             node.kind = 'joint'
 
             # Make matrix for node.
@@ -1308,6 +1314,7 @@ class NitroModel():
             transform = bone.matrix_local if bone else Matrix.Identity(4)
             if bone and bone.parent:
                 transform = bone.parent.matrix_local.inverted() @ transform
+            node.mtx = transform.copy()
 
             # Transform node.
             euler = transform.to_euler('XYZ')
@@ -1513,6 +1520,22 @@ class NitroModel():
         self._node_by_name[name] = node
         self._node_by_index[index] = node
         return node
+
+    def create_named_node(self, name):
+        if name in self._node_by_name:
+            if name == self.root_name:
+                raise ValueError(
+                    f"A bone or object is named '{name}', which is also "
+                    "the Root node name the exporter gives its own top "
+                    "level node. Rename the bone or object, or change Root "
+                    "node name in the export settings."
+                )
+            raise ValueError(
+                f"More than one bone or object is named '{name}'. Every "
+                "node in the exported model needs its own name, so rename "
+                "one of them."
+            )
+        return self.find_node(name)
 
     def find_node_by_index(self, index):
         return self._node_by_index.get(index)

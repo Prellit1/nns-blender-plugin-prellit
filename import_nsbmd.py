@@ -688,8 +688,8 @@ def build_armature(context, model, geometry, convert_axes, bone_length,
     if len(skipped) == len(nodes):
         return None, set()
     conv = Matrix(DS_TO_BLENDER)
-    arm_data = bpy.data.armatures.new(model['name'])
-    arm_obj = bpy.data.objects.new(model['name'], arm_data)
+    arm_data = bpy.data.armatures.new(model['name'] + "_armature")
+    arm_obj = bpy.data.objects.new(model['name'] + "_armature", arm_data)
     context.collection.objects.link(arm_obj)
     context.view_layer.objects.active = arm_obj
     arm_obj.select_set(True)

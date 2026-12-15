@@ -63,6 +63,24 @@ def is_quad_flat(obj, polygon, tolerance_degrees):
     return angle <= tolerance_degrees
 
 
+def unique_name(name, used, limit):
+    if name not in used:
+        return name
+    number = 1
+    while True:
+        suffix = '_' + str(number)
+        candidate = name[:limit - len(suffix)] + suffix
+        if candidate not in used:
+            return candidate
+        number += 1
+
+
+def object_local_matrix(obj):
+    if obj.parent is None:
+        return obj.matrix_basis.copy()
+    return obj.parent.matrix_world.inverted_safe() @ obj.matrix_world
+
+
 def force_apply_object_transform(obj):
     """Applies obj's location/rotation/scale the same way Ctrl+A > All
     Transforms does in the viewport, so obj.matrix_basis becomes
@@ -204,6 +222,7 @@ class NitroModelTexture():
             plt_size = nns_tga.get_palette_size(tga)
             palette = model.add_palette(self.palette_name, plt_data, plt_size)
             self.palette_idx = palette.index
+            self.palette_name = palette.name
 
 
 class NitroModelPalette():
@@ -933,8 +952,7 @@ class NitroModel():
         for obj in bpy.context.view_layer.objects:
             if obj.parent:
                 continue
-            if obj.type in ['EMPTY', 'ARMATURE', 'MESH']:
-                root_objects.append(obj)
+            root_objects.append(obj)
         children = self.process_children(root, root_objects)
         root.child = children[0].index if children else -1
         self.apply_transformations()
@@ -959,6 +977,7 @@ class NitroModel():
             self.remove_node(node)
         child = self.find_node_by_index(root.child)
         if (child is not None and child.brother_next == -1
+                and child.kind != 'joint'
                 and child.mtx is not None
                 and not self.node_has_matrix(root)):
             root_mtx = Euler(
@@ -1164,14 +1183,20 @@ class NitroModel():
         spliced directly into the caller's sibling list, in its place).
         """
         if obj.type not in ['EMPTY', 'ARMATURE', 'MESH']:
-            return []
+            combined_mtx = extra_mtx @ object_local_matrix(obj)
+            result = []
+            for child in sort_by_node_id(
+                    obj.children, lambda o: getattr(o, 'nns_node_id', -1)):
+                result.extend(self._process_object(
+                    parent, child, combined_mtx))
+            return result
 
         node_mode = self.settings.get('imd_node_mode', 'per_object')
 
         if obj.type == 'EMPTY' and (
                 getattr(obj, 'nns_skip_node', False)
                 or node_mode == 'bones_only'):
-            combined_mtx = extra_mtx @ obj.matrix_basis
+            combined_mtx = extra_mtx @ object_local_matrix(obj)
             result = []
             for child in sort_by_node_id(
                     obj.children, lambda o: getattr(o, 'nns_node_id', -1)):
@@ -1181,7 +1206,7 @@ class NitroModel():
 
         if obj.type == 'MESH' and node_mode == 'bones_only':
             # No node for this mesh, its own position/rotation/scale (plus anything inherited from a pass-through ancestor) gets baked directly into its vertex data instead, and its geometry is attached to the nearest real node above it (the root, or an enclosing bone) rather than a node of its own. This is what "bones only" node mode means: parent or weight-paint a mesh to a bone if it needs a node.
-            combined_mtx = extra_mtx @ obj.matrix_basis
+            combined_mtx = extra_mtx @ object_local_matrix(obj)
             if obj.nns_billboard in ['on', 'y_on']:
                 logger.log(
                     f"'{obj.name}' has billboard enabled but node "
@@ -1207,7 +1232,7 @@ class NitroModel():
             )
             already_identity = (
                 is_identity_matrix(extra_mtx)
-                and is_identity_matrix(obj.matrix_basis))
+                and is_identity_matrix(object_local_matrix(obj)))
 
             # If the armature isn't at the origin yet, and there's no pass-through ancestor transform in the way (force-applying the armature's own transform can't fix an ancestor's), try applying its transform with Blender's own operator instead of just giving up on dropping its node. This is the the user is supposed to apply transforms anyway case: rather than requiring that as manual prep work, do it for them.
             if (want_to_skip and not already_identity
@@ -1215,7 +1240,7 @@ class NitroModel():
                     and self.settings.get(
                         'imd_force_apply_transforms', True)):
                 force_apply_object_transform(obj)
-                already_identity = is_identity_matrix(obj.matrix_basis)
+                already_identity = is_identity_matrix(object_local_matrix(obj))
 
             if want_to_skip and already_identity:
                 # Nothing left to fold in, so splice its bones/children directly into the parent's child list instead of spending a node on the armature object itself.
@@ -1249,7 +1274,7 @@ class NitroModel():
         node = self.create_named_node(obj.name)
 
         # Transform, is equal for all objects. Also store the matrix for culling and merging.
-        node.mtx = extra_mtx @ obj.matrix_basis
+        node.mtx = extra_mtx @ object_local_matrix(obj)
         node.set_scale_rot_trans(self.settings['imd_magnification'])
 
         if obj.type == 'EMPTY':
@@ -1314,7 +1339,6 @@ class NitroModel():
             transform = bone.matrix_local if bone else Matrix.Identity(4)
             if bone and bone.parent:
                 transform = bone.parent.matrix_local.inverted() @ transform
-            node.mtx = transform.copy()
 
             # Transform node.
             euler = transform.to_euler('XYZ')
@@ -1394,6 +1418,8 @@ class NitroModel():
         })
 
     def add_palette(self, name, data, size):
+        if any(p.name == name and p.data != data for p in self.palettes):
+            name = unique_name(name, {p.name for p in self.palettes}, 15)
         self.palettes.append(
             NitroModelPalette(name, data, size, len(self.palettes)))
         return self.palettes[-1]
@@ -1403,6 +1429,8 @@ class NitroModel():
         if texture is not None:
             return texture
         texture = NitroModelTexture(self, path, len(self.textures))
+        texture.name = unique_name(
+            texture.name, {t.name for t in self.textures}, 15)
         self.textures.append(texture)
         self._texture_by_path[path] = texture
         return texture
@@ -1413,6 +1441,14 @@ class NitroModel():
             return material
         index = len(self.materials)
         material = NitroModelMaterial(self, blender_index, index)
+        for other in self.materials:
+            if other.name[:16] == material.name[:16]:
+                raise ValueError(
+                    f"The materials '{other.name}' and '{material.name}' "
+                    "have the same first 16 characters. The DS only keeps "
+                    "16, so the exported model would have two materials "
+                    "with the same name. Rename one of them."
+                )
         self.materials.append(material)
         self._material_by_blender_index[blender_index] = material
         return material
@@ -1505,7 +1541,8 @@ class NitroModel():
         if polygon is not None:
             return polygon
         index = len(self.polygons)
-        polygon = NitroModelPolygon(index, name)
+        polygon = NitroModelPolygon(index, unique_name(
+            name[:16], {p.name for p in self.polygons}, 16))
         self.polygons.append(polygon)
         self._polygon_by_name[name] = polygon
         return polygon
@@ -1522,6 +1559,14 @@ class NitroModel():
         return node
 
     def create_named_node(self, name):
+        for other in self.nodes:
+            if other.name != name and other.name[:16] == name[:16]:
+                raise ValueError(
+                    f"'{other.name}' and '{name}' have the same first 16 "
+                    "characters. The DS only keeps 16, so the exported "
+                    "model would have two nodes with the same name. Rename "
+                    "one of the bones or objects."
+                )
         if name in self._node_by_name:
             if name == self.root_name:
                 raise ValueError(

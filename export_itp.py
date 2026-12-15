@@ -52,6 +52,12 @@ class NitroTXPImagePalette:
         self.palettes.append(plt)
         return len(self.palettes)-1
 
+    def find_texture_palette(self, tex):
+        name = getattr(tex, 'palette_name', None)
+        if name:
+            return self.find_palette(name)
+        return 0 if self.palettes else -1
+
 
 class NitroTXPData:
     def __init__(self):
@@ -107,7 +113,7 @@ class NitroTXP:
 
             if has_action:
                 action = bld_material.animation_data.action
-                self.info.set_frame_size(int(action.frame_range[1]))
+                self.info.set_frame_size(int(action.frame_range[1]) + 1)
                 self.set_data(action, bld_material, model)
             else:
                 self.set_static_data(bld_material, model)
@@ -118,7 +124,7 @@ class NitroTXP:
         tex = model.find_texture(path)
 
         id_tex = self.imgPlt.find_image(tex.name)
-        id_plt = self.imgPlt.find_palette(tex.palette_name)
+        id_plt = self.imgPlt.find_texture_palette(tex)
 
         head = self.data.find_plt_img_frm([id_plt], [id_tex], [0])
         self.pattern_anm[material.name] = [1, head]
@@ -138,8 +144,9 @@ class NitroTXP:
                         if evaluation != prev:
                             prev = evaluation
 
-                            id_tex = int(evaluation)
-                            tex = material.nns_texframe_reference[id_tex]
+                            refs = material.nns_texframe_reference
+                            id_tex = min(max(int(evaluation), 0), len(refs) - 1)
+                            tex = refs[id_tex]
                             path = os.path.realpath(
                                 bpy.path.abspath(tex.image.filepath))
                             tex_name = model.find_texture(path)
@@ -147,7 +154,7 @@ class NitroTXP:
                             id_tex = self.imgPlt.find_image(tex_name.name)
                             material_imgPattern.append(id_tex)
 
-                            idPlt = self.imgPlt.find_palette(tex_name.palette_name)
+                            idPlt = self.imgPlt.find_texture_palette(tex_name)
                             material_pltPattern.append(idPlt)
 
                             material_frmPattern.append(int(frame))
@@ -169,7 +176,7 @@ class NitroTXP:
             path = os.path.realpath(bpy.path.abspath(ref.image.filepath))
             texName = model.find_texture(path)
             self.imgPlt.find_image(texName.name)
-            self.imgPlt.find_palette(texName.palette_name)
+            self.imgPlt.find_texture_palette(texName)
 
 
 def generate_txp_info(itp, info):

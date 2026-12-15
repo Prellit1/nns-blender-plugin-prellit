@@ -1057,6 +1057,10 @@ def generate_fog_material_nodes(material):
     links.new(nns_fog.outputs[0], mix_shader.inputs[2])
 
 
+def material_uses_nodes(material):
+    return bpy.app.version >= (5, 0, 0) or material.use_nodes
+
+
 def get_material_texture_image(material):
     """Returns the Image this NNS material should use, or None.
 
@@ -1167,6 +1171,8 @@ def update_light_toggle(self, context):
 
 def generate_nodes(material):
     if material is not None and material.is_nns:
+        if material.node_tree is None:
+            material.use_nodes = True
         nodes = material.node_tree.nodes
         nodes.clear()
         links = material.node_tree.links
@@ -1445,6 +1451,8 @@ def update_nodes_use_only_diffuse(material):
     if material is None:
         return
     mask_node = material.node_tree.nodes.get("UseOnlyDiffuse?")
+    if mask_node is None:
+        return
     use_only_diffuse = True
     lights = (material.nns_light0, material.nns_light1, material.nns_light2, material.nns_light3)
     for light in lights:
@@ -1518,8 +1526,10 @@ def update_nodes_srt(material):
                 )
 
                 node_i = material.node_tree.nodes.get('nns_node_image')
-                if material.nns_texframe_reference:
-                    node_i.image = material.nns_texframe_reference[material.nns_texframe_reference_index].image
+                refs = material.nns_texframe_reference
+                if refs:
+                    index = min(max(material.nns_texframe_reference_index, 0), len(refs) - 1)
+                    node_i.image = refs[index].image
                 else:
                     node_i.image = material.nns_image
             except Exception:
@@ -1608,7 +1618,8 @@ def create_nns_material(obj):
         bpy.context.object.active_material_index = len(obj.material_slots) - 1
 
     material.is_nns = True
-    material.use_nodes = True
+    if bpy.app.version < (5, 0, 0):
+        material.use_nodes = True
     material.blend_method = 'CLIP'
 
     generate_nodes(material)
@@ -1696,7 +1707,7 @@ class NTR_PT_material_texframe(bpy.types.Panel):
 
         if mat is None:
             pass
-        elif not (mat.use_nodes and mat.is_nns):
+        elif not (material_uses_nodes(mat) and mat.is_nns):
             pass
         else:
             layout = layout.box()
@@ -1741,7 +1752,7 @@ class NTR_PT_material_keyframe(bpy.types.Panel):
 
         if mat is None:
             pass
-        elif not (mat.use_nodes and mat.is_nns):
+        elif not (material_uses_nodes(mat) and mat.is_nns):
             pass
         elif "tx" in mat.nns_mat_type:
             layout = layout.box()
@@ -2002,7 +2013,7 @@ class NTR_PT_material_options(bpy.types.Panel):
 
         if mat is None:
             pass
-        elif not (mat.use_nodes and mat.is_nns):
+        elif not (material_uses_nodes(mat) and mat.is_nns):
             pass
         else:
             layout = layout.box()
@@ -2086,7 +2097,12 @@ class NTR_PT_material_options(bpy.types.Panel):
                 row.prop(mat, "nns_tex_effect_mtx_3")
 
 
+_registered_props = {}
+
+
 def material_register():
+    props_before = {name: set(getattr(bpy.types, name).bl_rna.properties.keys())
+                    for name in ('Material', 'Scene')}
     safe_register_class(NTRTexReference)
     safe_register_class(NewTexReference)
     safe_register_class(DeleteTexReference)
@@ -2504,12 +2520,25 @@ def material_register():
     safe_register_class(NNS_OT_refresh_budget_stats)
     safe_register_class(NNS_PT_budget_stats)
 
+    for name, keys in props_before.items():
+        added = set(getattr(bpy.types, name).bl_rna.properties.keys()) - keys
+        _registered_props.setdefault(name, set()).update(added)
+
 
 def material_unregister():
     if frame_change_handler in bpy.app.handlers.frame_change_pre:
         bpy.app.handlers.frame_change_pre.remove(frame_change_handler)
     if migrate_legacy_textures in bpy.app.handlers.load_post:
         bpy.app.handlers.load_post.remove(migrate_legacy_textures)
+
+    for name, keys in _registered_props.items():
+        owner = getattr(bpy.types, name)
+        for key in keys:
+            try:
+                delattr(owner, key)
+            except AttributeError:
+                pass
+    _registered_props.clear()
 
     bpy.utils.unregister_class(NTRTexReference)
     bpy.utils.unregister_class(NewTexReference)

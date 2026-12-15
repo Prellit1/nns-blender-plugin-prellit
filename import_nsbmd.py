@@ -635,7 +635,8 @@ def _material_color(c):
 
 def apply_material_settings(material, mat, index, vertex_colored):
     material.is_nns = True
-    material.use_nodes = True
+    if bpy.app.version < (5, 0, 0):
+        material.use_nodes = True
     material.blend_method = 'CLIP'
     material.nns_material_id = index
     material.nns_color_type = 'vertex' if vertex_colored else 'solid'
